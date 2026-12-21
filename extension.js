@@ -1,8 +1,8 @@
 /*
  * Night Light Temperature Slider for GNOME Shell 50/51+
  * Adds an inline Night Light color temperature slider (1700K–4700K) with a live
- * Kelvin readout, interactive Night Light toggle icon, instant gsd-color LUT
- * preview, and one-click Kelvin presets directly to the Quick Settings menu.
+ * Kelvin readout, interactive Night Light toggle icon, 24/7 Always-On hold,
+ * schedule mode selector, and one-click Kelvin presets directly to Quick Settings.
  *
  * Uses QuickSettingsMenu.insertItemBefore() without monkey-patching
  * QuickSettingsMenu.prototype or reparenting built-in Shell widgets so
@@ -29,9 +29,9 @@ const COLOR_INTERFACE_NAME = 'org.gnome.SettingsDaemon.Color';
 // 0.0 (left) = 4700K (Less Warm) -> 1.0 (right) = 1700K (More Warm)
 const MIN_TEMP_K = 1700;
 const MAX_TEMP_K = 4700;
-const PREVIEW_DURATION_S = 5;
-const PREVIEW_THROTTLE_MS = 450;
 const PRESET_MATCH_TOLERANCE_K = 50;
+const DEFAULT_MANUAL_FROM = 20.0;
+const DEFAULT_MANUAL_TO = 6.0;
 
 const PRESETS = [
     {kelvin: 4700, label: '4700 K — Mild Warm'},
@@ -67,6 +67,14 @@ function sliderToKelvin(value) {
     return Math.round(MAX_TEMP_K - clamped * (MAX_TEMP_K - MIN_TEMP_K));
 }
 
+function formatHour(hourFloat) {
+    const wrapped = ((hourFloat % 24) + 24) % 24;
+    const totalMins = Math.round(wrapped * 60) % (24 * 60);
+    const hh = String(Math.floor(totalMins / 60)).padStart(2, '0');
+    const mm = String(totalMins % 60).padStart(2, '0');
+    return `${hh}:${mm}`;
+}
+
 const NightLightTemperatureSlider = GObject.registerClass(
 class NightLightTemperatureSlider extends QuickSlider {
     _init() {
@@ -75,15 +83,18 @@ class NightLightTemperatureSlider extends QuickSlider {
             iconReactive: true,
             iconLabel: 'Toggle Night Light',
             menuEnabled: true,
-            menuButtonAccessibleName: 'Open Night Light temperature presets',
+            menuButtonAccessibleName: 'Open Night Light temperature and schedule menu',
         });
 
         this._destroyed = false;
         this._syncing = false;
-        this._lastPreviewUs = 0;
-        this._previewTimerId = 0;
         this._cancellable = new Gio.Cancellable();
         this._presetItems = [];
+        this._modeItems = [];
+        this._savedManualSchedule = {
+            from: DEFAULT_MANUAL_FROM,
+            to: DEFAULT_MANUAL_TO,
+        };
 
         this.slider.accessible_name = 'Night Light Temperature';
 
@@ -107,13 +118,60 @@ class NightLightTemperatureSlider extends QuickSlider {
             GObject.BindingFlags.SYNC_CREATE
         );
 
-        // Build expandable preset submenu
+        // GSettings for org.gnome.settings-daemon.plugins.color
+        this._settings = new Gio.Settings({schema_id: COLOR_SCHEMA});
+        this._rememberManualScheduleIfValid();
+
+        // Build expandable schedule & preset submenu
         this.menu.setHeader('night-light-symbolic', 'Night Light Temperature', '');
+
+        this._modeSection = new PopupMenu.PopupMenuSection();
+        this._alwaysOnItem = new PopupMenu.PopupMenuItem('Always On (24/7 Manual)');
+        this._alwaysOnItem.connectObject('activate', () => {
+            this._enableAlwaysOnSchedule();
+            if (!this._settings.get_boolean('night-light-enabled'))
+                this._settings.set_boolean('night-light-enabled', true);
+            if (this._getProxyBool('DisabledUntilTomorrow'))
+                this._setDisabledUntilTomorrow(false);
+        }, this);
+
+        this._manualScheduleItem = new PopupMenu.PopupMenuItem(this._formatManualScheduleLabel());
+        this._manualScheduleItem.connectObject('activate', () => {
+            const {from, to} = this._savedManualSchedule;
+            if (this._settings.get_boolean('night-light-schedule-automatic'))
+                this._settings.set_boolean('night-light-schedule-automatic', false);
+            if (this._settings.get_double('night-light-schedule-from') !== from)
+                this._settings.set_double('night-light-schedule-from', from);
+            if (this._settings.get_double('night-light-schedule-to') !== to)
+                this._settings.set_double('night-light-schedule-to', to);
+            if (!this._settings.get_boolean('night-light-enabled'))
+                this._settings.set_boolean('night-light-enabled', true);
+        }, this);
+
+        this._autoScheduleItem = new PopupMenu.PopupMenuItem('Sunset to Sunrise');
+        this._autoScheduleItem.connectObject('activate', () => {
+            if (!this._settings.get_boolean('night-light-schedule-automatic'))
+                this._settings.set_boolean('night-light-schedule-automatic', true);
+            if (!this._settings.get_boolean('night-light-enabled'))
+                this._settings.set_boolean('night-light-enabled', true);
+        }, this);
+
+        this._modeSection.addMenuItem(this._alwaysOnItem);
+        this._modeSection.addMenuItem(this._manualScheduleItem);
+        this._modeSection.addMenuItem(this._autoScheduleItem);
+        this._modeItems = [
+            this._alwaysOnItem,
+            this._manualScheduleItem,
+            this._autoScheduleItem,
+        ];
+        this.menu.addMenuItem(this._modeSection);
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
         this._presetSection = new PopupMenu.PopupMenuSection();
         for (const preset of PRESETS) {
             const item = new PopupMenu.PopupMenuItem(preset.label);
             item.connectObject('activate', () => {
-                this._applyKelvin(preset.kelvin, false);
+                this._applyKelvin(preset.kelvin);
             }, this);
             this._presetSection.addMenuItem(item);
             this._presetItems.push({kelvin: preset.kelvin, item});
@@ -122,11 +180,19 @@ class NightLightTemperatureSlider extends QuickSlider {
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         this.menu.addSettingsAction('Display & Night Light Settings', 'gnome-display-panel.desktop');
 
-        // GSettings for org.gnome.settings-daemon.plugins.color
-        this._settings = new Gio.Settings({schema_id: COLOR_SCHEMA});
+        // Watch GSettings changes
         this._settings.connectObject(
             'changed::night-light-temperature', () => this._syncFromSettings(),
             'changed::night-light-enabled', () => this._syncState(),
+            'changed::night-light-schedule-automatic', () => this._syncState(),
+            'changed::night-light-schedule-from', () => {
+                this._rememberManualScheduleIfValid();
+                this._syncState();
+            },
+            'changed::night-light-schedule-to', () => {
+                this._rememberManualScheduleIfValid();
+                this._syncState();
+            },
             this
         );
 
@@ -163,6 +229,42 @@ class NightLightTemperatureSlider extends QuickSlider {
         this._syncFromSettings();
     }
 
+    _rememberManualScheduleIfValid() {
+        if (!this._settings)
+            return;
+        const from = this._settings.get_double('night-light-schedule-from');
+        const to = this._settings.get_double('night-light-schedule-to');
+        if (Math.abs(from - to) >= 0.001)
+            this._savedManualSchedule = {from, to};
+    }
+
+    _formatManualScheduleLabel() {
+        const {from, to} = this._savedManualSchedule;
+        return `Evening Schedule (${formatHour(from)} – ${formatHour(to)})`;
+    }
+
+    _isAlwaysOnSchedule() {
+        if (!this._settings)
+            return false;
+        return !this._settings.get_boolean('night-light-schedule-automatic') &&
+            Math.abs(
+                this._settings.get_double('night-light-schedule-from') -
+                this._settings.get_double('night-light-schedule-to')
+            ) < 0.001;
+    }
+
+    _enableAlwaysOnSchedule() {
+        if (!this._settings)
+            return;
+        this._rememberManualScheduleIfValid();
+        if (this._settings.get_boolean('night-light-schedule-automatic'))
+            this._settings.set_boolean('night-light-schedule-automatic', false);
+        if (this._settings.get_double('night-light-schedule-from') !== 0.0)
+            this._settings.set_double('night-light-schedule-from', 0.0);
+        if (this._settings.get_double('night-light-schedule-to') !== 0.0)
+            this._settings.set_double('night-light-schedule-to', 0.0);
+    }
+
     _getProxyBool(propName) {
         try {
             const val = this._proxy?.get_cached_property(propName);
@@ -192,19 +294,36 @@ class NightLightTemperatureSlider extends QuickSlider {
 
         const kelvin = kelvinOverride ?? this._settings.get_uint('night-light-temperature');
         const enabled = this._settings.get_boolean('night-light-enabled');
+        const autoSchedule = this._settings.get_boolean('night-light-schedule-automatic');
+        const alwaysOn = this._isAlwaysOnSchedule();
         const active = this._getProxyBool('NightLightActive');
         const disabledUntilTomorrow = this._getProxyBool('DisabledUntilTomorrow');
+
+        this._manualScheduleItem.label.text = this._formatManualScheduleLabel();
+        this._alwaysOnItem.setOrnament(alwaysOn ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE);
+        this._autoScheduleItem.setOrnament(autoSchedule ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE);
+        this._manualScheduleItem.setOrnament(
+            (!alwaysOn && !autoSchedule) ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE
+        );
 
         let statusText;
         if (active) {
             this._icon.style = 'color: #ffad42;';
-            statusText = `Active • ${kelvin} K`;
+            statusText = alwaysOn
+                ? `Active (Always On) • ${kelvin} K`
+                : `Active (Scheduled) • ${kelvin} K`;
         } else if (enabled && disabledUntilTomorrow) {
             this._icon.style = 'opacity: 0.5;';
             statusText = `Paused Until Tomorrow • ${kelvin} K`;
         } else if (enabled) {
             this._icon.style = 'color: #ffd299; opacity: 0.85;';
-            statusText = `Scheduled • ${kelvin} K`;
+            if (autoSchedule) {
+                statusText = `Scheduled (Sunset–Sunrise) • ${kelvin} K`;
+            } else {
+                const from = this._settings.get_double('night-light-schedule-from');
+                const to = this._settings.get_double('night-light-schedule-to');
+                statusText = `Scheduled (${formatHour(from)}–${formatHour(to)}) • ${kelvin} K`;
+            }
         } else {
             this._icon.style = 'opacity: 0.5;';
             statusText = `Off • ${kelvin} K`;
@@ -231,15 +350,20 @@ class NightLightTemperatureSlider extends QuickSlider {
 
     _onSliderChanged() {
         const kelvin = sliderToKelvin(this.slider.value);
-        this._applyKelvin(kelvin, true);
+        this._applyKelvin(kelvin);
     }
 
-    _applyKelvin(kelvin, throttledPreview) {
+    _applyKelvin(kelvin) {
         if (this._destroyed || !this._settings)
             return;
 
         this._tempLabel.text = `${kelvin}K`;
         this._updatePresets(kelvin);
+
+        // Hold manually adjusted temperatures 24/7 (schedule 0.0–0.0) so gsd-color
+        // applies and keeps the exact Kelvin without a 5s preview reset or twilight smear.
+        if (!this._isAlwaysOnSchedule())
+            this._enableAlwaysOnSchedule();
 
         if (this._settings.get_uint('night-light-temperature') !== kelvin)
             this._settings.set_uint('night-light-temperature', kelvin);
@@ -251,7 +375,6 @@ class NightLightTemperatureSlider extends QuickSlider {
             this._setDisabledUntilTomorrow(false);
 
         this._syncState(kelvin);
-        this._triggerPreview(throttledPreview);
     }
 
     _onIconClicked() {
@@ -259,75 +382,19 @@ class NightLightTemperatureSlider extends QuickSlider {
             return;
 
         const enabled = this._settings.get_boolean('night-light-enabled');
+        const active = this._getProxyBool('NightLightActive');
         const disabledUntilTomorrow = this._getProxyBool('DisabledUntilTomorrow');
 
-        if (!enabled) {
-            this._settings.set_boolean('night-light-enabled', true);
+        if (enabled && active && !disabledUntilTomorrow) {
+            this._settings.set_boolean('night-light-enabled', false);
+        } else {
+            if (!active)
+                this._enableAlwaysOnSchedule();
+            if (!enabled)
+                this._settings.set_boolean('night-light-enabled', true);
             if (disabledUntilTomorrow)
                 this._setDisabledUntilTomorrow(false);
-        } else if (disabledUntilTomorrow) {
-            this._setDisabledUntilTomorrow(false);
-        } else {
-            this._settings.set_boolean('night-light-enabled', false);
         }
-    }
-
-    _triggerPreview(throttled) {
-        if (this._destroyed)
-            return;
-
-        if (!throttled) {
-            if (this._previewTimerId) {
-                GLib.Source.remove(this._previewTimerId);
-                this._previewTimerId = 0;
-            }
-            this._lastPreviewUs = GLib.get_monotonic_time();
-            this._callNightLightPreview();
-            return;
-        }
-
-        const nowUs = GLib.get_monotonic_time();
-        const elapsedMs = (nowUs - this._lastPreviewUs) / 1000;
-        if (elapsedMs >= PREVIEW_THROTTLE_MS) {
-            if (this._previewTimerId) {
-                GLib.Source.remove(this._previewTimerId);
-                this._previewTimerId = 0;
-            }
-            this._lastPreviewUs = nowUs;
-            this._callNightLightPreview();
-        } else if (!this._previewTimerId) {
-            const delayMs = Math.max(10, Math.ceil(PREVIEW_THROTTLE_MS - elapsedMs));
-            this._previewTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delayMs, () => {
-                this._previewTimerId = 0;
-                if (!this._destroyed) {
-                    this._lastPreviewUs = GLib.get_monotonic_time();
-                    this._callNightLightPreview();
-                }
-                return GLib.SOURCE_REMOVE;
-            });
-        }
-    }
-
-    _callNightLightPreview() {
-        Gio.DBus.session.call(
-            COLOR_BUS_NAME,
-            COLOR_OBJECT_PATH,
-            COLOR_INTERFACE_NAME,
-            'NightLightPreview',
-            new GLib.Variant('(u)', [PREVIEW_DURATION_S]),
-            null,
-            Gio.DBusCallFlags.NONE,
-            -1,
-            this._cancellable,
-            (conn, res) => {
-                try {
-                    conn.call_finish(res);
-                } catch (e) {
-                    if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
-                        console.debug(`[night-light-slider] NightLightPreview failed: ${e.message}`);
-                }
-            }
-        );
     }
 
     _setDisabledUntilTomorrow(disabled) {
@@ -359,10 +426,6 @@ class NightLightTemperatureSlider extends QuickSlider {
     destroy() {
         this._destroyed = true;
 
-        if (this._previewTimerId) {
-            GLib.Source.remove(this._previewTimerId);
-            this._previewTimerId = 0;
-        }
         if (this._cancellable) {
             this._cancellable.cancel();
             this._cancellable = null;
@@ -374,6 +437,10 @@ class NightLightTemperatureSlider extends QuickSlider {
 
         // Close submenu synchronously before destroying so QuickSettingsMenu un-dims cleanly
         this.menu?.close({animate: false});
+
+        for (const item of this._modeItems)
+            item.disconnectObject(this);
+        this._modeItems = [];
 
         for (const entry of this._presetItems)
             entry.item.disconnectObject(this);

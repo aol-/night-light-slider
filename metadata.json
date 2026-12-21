@@ -1,11 +1,11 @@
 {
   "name": "Night Light Temperature Slider",
-  "description": "Adds an inline Night Light color temperature slider (1700K–4700K) with live Kelvin readout, quick toggle icon, instant hardware LUT preview, and one-click Kelvin presets directly to the GNOME Quick Settings menu (GNOME 50/51+).",
+  "description": "Adds an inline Night Light color temperature slider (1700K–4700K) with live Kelvin readout, 24/7 Always-On hold, schedule mode selector, quick toggle icon, and one-click Kelvin presets directly to the GNOME Quick Settings menu (GNOME 50/51+).",
   "shell-version": [
     "50",
     "51"
   ],
   "url": "https://github.com/aol-/night-light-slider",
   "uuid": "night-light-slider@yuup.com",
-  "version": 1
+  "version": 2
 }
